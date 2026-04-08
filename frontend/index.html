@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Flood Risk Advisor — Southwest England</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+#map { position: absolute; top: 0; left: 0; right: 320px; bottom: 0; }
+#sidebar { position: absolute; top: 0; right: 0; width: 320px; bottom: 0; background: #fff; overflow-y: auto; border-left: 2px solid #e0e0e0; padding: 16px; }
+h1 { font-size: 18px; color: #1565c0; margin-bottom: 4px; }
+.subtitle { font-size: 12px; color: #666; margin-bottom: 16px; }
+.layer-toggle { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 14px; cursor: pointer; }
+.layer-toggle input { cursor: pointer; }
+.section { margin-bottom: 20px; }
+.section-title { font-size: 13px; font-weight: 600; color: #333; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; border-bottom: 1px solid #eee; padding-bottom: 4px; }
+#risk-panel { display: none; }
+.risk-card { padding: 12px; border-radius: 8px; margin-bottom: 12px; }
+.risk-high { background: #ffebee; border: 1px solid #ef9a9a; }
+.risk-medium { background: #fff3e0; border: 1px solid #ffcc80; }
+.risk-low { background: #e8f5e9; border: 1px solid #a5d6a7; }
+.risk-level { font-size: 20px; font-weight: 700; margin-bottom: 4px; }
+.risk-summary { font-size: 13px; color: #444; line-height: 1.4; }
+.detail-row { display: flex; justify-content: space-between; font-size: 13px; padding: 4px 0; border-bottom: 1px solid #f5f5f5; }
+.detail-label { color: #666; }
+.detail-value { font-weight: 500; }
+.click-hint { text-align: center; color: #999; font-size: 13px; margin-top: 12px; padding: 20px; background: #fafafa; border-radius: 8px; }
+.loading { text-align: center; color: #1565c0; padding: 20px; }
+.legend { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 4px; }
+.legend-color { width: 16px; height: 12px; border-radius: 2px; opacity: 0.7; }
+</style>
+</head>
+<body>
+
+<div id="map"></div>
+
+<div id="sidebar">
+  <h1>Flood Risk Advisor</h1>
+  <p class="subtitle">Southwest England — Exmoor &amp; North Devon</p>
+
+  <div class="section">
+    <div class="section-title">Map Layers</div>
+    <label class="layer-toggle"><input type="checkbox" id="tog-flood_zone_3" checked> Flood Zone 3 (High Risk)</label>
+    <label class="layer-toggle"><input type="checkbox" id="tog-flood_zone_2"> Flood Zone 2 (Medium Risk)</label>
+    <label class="layer-toggle"><input type="checkbox" id="tog-flood_defences" checked> Flood Defences</label>
+    <label class="layer-toggle"><input type="checkbox" id="tog-historic_floods"> Historic Floods</label>
+    <label class="layer-toggle"><input type="checkbox" id="tog-main_rivers"> Main Rivers</label>
+  </div>
+
+  <div class="section">
+    <div class="section-title">Legend</div>
+    <div class="legend"><div class="legend-color" style="background:#d32f2f"></div> Flood Zone 3 — High probability</div>
+    <div class="legend"><div class="legend-color" style="background:#ff9800"></div> Flood Zone 2 — Medium probability</div>
+    <div class="legend"><div class="legend-color" style="background:#2196f3"></div> Main Rivers</div>
+    <div class="legend"><div class="legend-color" style="background:#4caf50;border:2px solid #2e7d32"></div> Flood Defences</div>
+    <div class="legend"><div class="legend-color" style="background:#7b1fa2"></div> Historic Flood Outlines</div>
+  </div>
+
+  <div class="section">
+    <div class="section-title">Risk Assessment</div>
+    <div id="risk-hint" class="click-hint">Click anywhere on the map to check flood risk at that location</div>
+    <div id="risk-loading" class="loading" style="display:none">Checking flood risk...</div>
+    <div id="risk-panel"></div>
+  </div>
+</div>
+
+<script>
+const LAYER_STYLES = {
+  flood_zone_3: { color: '#d32f2f', fillColor: '#d32f2f', fillOpacity: 0.3, weight: 1 },
+  flood_zone_2: { color: '#ff9800', fillColor: '#ff9800', fillOpacity: 0.25, weight: 1 },
+  flood_defences: { color: '#2e7d32', fillColor: '#4caf50', fillOpacity: 0.6, weight: 3 },
+  historic_floods: { color: '#7b1fa2', fillColor: '#7b1fa2', fillOpacity: 0.2, weight: 1 },
+  main_rivers: { color: '#2196f3', fillColor: '#2196f3', fillOpacity: 0.4, weight: 2 },
+};
+
+const map = L.map('map').setView([51.18, -3.62], 11);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '&copy; OpenStreetMap contributors | Flood data: Environment Agency',
+  maxZoom: 18,
+}).addTo(map);
+
+const layers = {};
+let clickMarker = null;
+
+function getBbox() {
+  const b = map.getBounds();
+  return `${b.getWest()},${b.getSouth()},${b.getEast()},${b.getNorth()}`;
+}
+
+async function loadLayer(name) {
+  if (layers[name]) { map.removeLayer(layers[name]); delete layers[name]; }
+
+  const tog = document.getElementById('tog-' + name);
+  if (!tog || !tog.checked) return;
+
+  try {
+    const resp = await fetch(`/api/layers/${name}?bbox=${getBbox()}`);
+    const geojson = await resp.json();
+    if (geojson.features && geojson.features.length > 0) {
+      layers[name] = L.geoJSON(geojson, {
+        style: () => LAYER_STYLES[name],
+        pointToLayer: (f, ll) => L.circleMarker(ll, { ...LAYER_STYLES[name], radius: 5 }),
+        onEachFeature: (f, layer) => {
+          if (f.properties && f.properties.name) {
+            layer.bindTooltip(f.properties.name, { sticky: true });
+          }
+        }
+      }).addTo(map);
+    }
+  } catch (e) {
+    console.error('Layer load error:', name, e);
+  }
+}
+
+function loadAllLayers() {
+  Object.keys(LAYER_STYLES).forEach(loadLayer);
+}
+
+// Layer toggles
+Object.keys(LAYER_STYLES).forEach(name => {
+  const tog = document.getElementById('tog-' + name);
+  if (tog) tog.addEventListener('change', () => loadLayer(name));
+});
+
+// Reload layers on map move
+map.on('moveend', loadAllLayers);
+
+// Initial load
+loadAllLayers();
+
+// Click for risk
+map.on('click', async (e) => {
+  const { lat, lng } = e.latlng;
+
+  if (clickMarker) map.removeLayer(clickMarker);
+  clickMarker = L.marker([lat, lng]).addTo(map);
+
+  document.getElementById('risk-hint').style.display = 'none';
+  document.getElementById('risk-loading').style.display = 'block';
+  document.getElementById('risk-panel').style.display = 'none';
+
+  try {
+    const resp = await fetch(`/api/risk/point?lat=${lat}&lng=${lng}`);
+    const data = await resp.json();
+
+    const riskClass = data.risk_level === 'High' ? 'risk-high' : data.risk_level === 'Medium' ? 'risk-medium' : 'risk-low';
+    const defence = data.nearest_defence
+      ? `${data.nearest_defence.name} (${data.nearest_defence.distance_m}m away)`
+      : 'None found';
+
+    document.getElementById('risk-panel').innerHTML = `
+      <div class="risk-card ${riskClass}">
+        <div class="risk-level" style="color:${data.risk_color}">${data.risk_level} Risk</div>
+        <div class="risk-summary">${data.summary}</div>
+      </div>
+      <div class="detail-row"><span class="detail-label">Flood Zone</span><span class="detail-value">${data.flood_zone}</span></div>
+      <div class="detail-row"><span class="detail-label">Nearest Defence</span><span class="detail-value">${defence}</span></div>
+      <div class="detail-row"><span class="detail-label">Historic Floods (500m)</span><span class="detail-value">${data.historic_floods_500m}</span></div>
+      <div class="detail-row"><span class="detail-label">Coordinates</span><span class="detail-value">${lat.toFixed(5)}, ${lng.toFixed(5)}</span></div>
+    `;
+    document.getElementById('risk-panel').style.display = 'block';
+  } catch (e) {
+    document.getElementById('risk-panel').innerHTML = '<div class="click-hint">Error checking risk. Try again.</div>';
+    document.getElementById('risk-panel').style.display = 'block';
+  }
+
+  document.getElementById('risk-loading').style.display = 'none';
+});
+</script>
+</body>
+</html>
